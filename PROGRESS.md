@@ -42,4 +42,7 @@
 
 | 파일 | 역할 |
 |---|---|
+| [Assets/Scripts/FirstPersonDriver.cs](Assets/Scripts/FirstPersonDriver.cs) | 캡슐 플레이어의 1인칭 이동, 운전석 탑승과 카메라 회전을 처리한다. |
+| [Assets/Scripts/PreIgnitionExam.cs](Assets/Scripts/PreIgnitionExam.cs) | 탑승 준비, 안전띠 착용과 수동 시동을 처리하고 운전장치 점검으로 이어 준다. |
+| [Assets/Scripts/ManualVehicleChecks.cs](Assets/Scripts/ManualVehicleChecks.cs) | 기어변속, 전조등, 방향지시등 및 와이퍼의 조작과 점검 결과를 처리한다. |
 
