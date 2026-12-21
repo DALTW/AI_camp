@@ -69,14 +69,14 @@ public sealed class ManualVehicleChecks : MonoBehaviour
             AdvanceCheck();
     }
 
-    public void SubmitBeat(bool hit)
+    public void SubmitBeat(bool hit, string failureMessage = "박자를 놓쳤습니다")
     {
         if (!IsAwaitingBeat)
             return;
 
         if (!hit)
         {
-            FinishCheck("박자를 놓쳤습니다", true);
+            FinishCheck(failureMessage, true);
             return;
         }
 

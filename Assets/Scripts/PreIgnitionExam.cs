@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.InputSystem;
+using UnityEngine.InputSystem.Controls;
 using UnityEngine.InputSystem.LowLevel;
 
 [RequireComponent(typeof(AudioSource))]
@@ -16,10 +18,17 @@ public sealed class PreIgnitionExam : MonoBehaviour
     [SerializeField, Range(30, 240)] private int beatsPerMinute = 90;
     [SerializeField, Range(0.03f, 0.3f)] private float hitWindowSeconds = 0.15f;
     [SerializeField, Range(0f, 1f)] private float metronomeVolume = 0.65f;
+    [SerializeField] private bool useMixedPatterns;
+    [SerializeField, Range(2, 5)] private int arrowSequenceLength = 3;
 
     private enum Step { Outside, Preparation, SeatBelt, WaitForInstruction, Clutch, Brake, StartEngine, DeviceChecks }
+    private enum Pattern { Tap, ArrowSequence, Hold }
 
-    private readonly InputAction beatInput = new("Exam Beat", InputActionType.Button, "<Keyboard>/space");
+    private static readonly Key[] ArrowKeys = { Key.UpArrow, Key.DownArrow, Key.LeftArrow, Key.RightArrow };
+    private readonly InputAction beatInput = new("Exam Beat", InputActionType.PassThrough);
+    private readonly Queue<(Key key, bool isPressed, double time)> beatEvents = new();
+    private readonly Pattern[] patternOrder = { Pattern.Tap, Pattern.ArrowSequence, Pattern.Hold };
+    private readonly Key[] notes = new Key[5];
     private Step step;
     private float instructionTime;
     private Font promptFont;
@@ -32,13 +41,26 @@ public sealed class PreIgnitionExam : MonoBehaviour
     private double validWindow;
     private bool beatPending;
     private bool metronomeRunning;
+    private bool retryPattern;
     private string beatFeedback = string.Empty;
     private double feedbackUntil;
-    private double? pressedBeat;
+    private int nextPattern;
+    private Pattern currentPattern;
+    private int noteIndex;
+    private int noteCount;
 
     private void Awake()
     {
         metronome = GetComponent<AudioSource>();
+        nextPattern = patternOrder.Length;
+        beatInput.AddBinding("<Keyboard>/space");
+        if (useMixedPatterns)
+        {
+            beatInput.AddBinding("<Keyboard>/upArrow");
+            beatInput.AddBinding("<Keyboard>/downArrow");
+            beatInput.AddBinding("<Keyboard>/leftArrow");
+            beatInput.AddBinding("<Keyboard>/rightArrow");
+        }
     }
 
     private void OnEnable()
@@ -51,7 +73,7 @@ public sealed class PreIgnitionExam : MonoBehaviour
     {
         beatInput.Disable();
         beatInput.performed -= RecordBeat;
-        pressedBeat = null;
+        beatEvents.Clear();
         beatPending = false;
         StopMetronome();
     }
@@ -67,8 +89,6 @@ public sealed class PreIgnitionExam : MonoBehaviour
 
     private void Update()
     {
-        double? tapTime = pressedBeat;
-        pressedBeat = null;
         switch (step)
         {
             case Step.Outside when driver.IsSeated:
@@ -88,16 +108,21 @@ public sealed class PreIgnitionExam : MonoBehaviour
         bool needsBeat = step is Step.SeatBelt or Step.Clutch or Step.Brake or Step.StartEngine ||
             (step == Step.DeviceChecks && vehicleChecks.IsAwaitingBeat);
         if (needsBeat)
-            UpdateBeat(tapTime);
+            UpdateBeat();
+        beatEvents.Clear();
     }
 
     private void RecordBeat(InputAction.CallbackContext context)
     {
         // 프레임이 늦어져도 입력 이벤트가 발생한 시각을 오디오 시간축으로 환산한다.
-        pressedBeat = AudioSettings.dspTime + context.time - InputState.currentTime;
+        if (context.control is KeyControl key)
+        {
+            double time = AudioSettings.dspTime + context.time - InputState.currentTime;
+            beatEvents.Enqueue((key.keyCode, key.isPressed, time));
+        }
     }
 
-    private void UpdateBeat(double? tapTime)
+    private void UpdateBeat()
     {
         double now = AudioSettings.dspTime;
         if (!beatPending)
@@ -106,32 +131,105 @@ public sealed class PreIgnitionExam : MonoBehaviour
                 StartMetronome(now);
 
             // 안내가 표시된 뒤 준비할 시간을 주고 같은 박자 간격 위에서 목표를 고른다.
-            double earliestBeat = now + secondsPerBeat * 0.5;
+            noteIndex = 0;
+            if (!retryPattern)
+                PreparePattern();
+            retryPattern = false;
+            double leadBeats = currentPattern == Pattern.Tap ? 0.5 : 1.0;
+            double earliestBeat = now + secondsPerBeat * leadBeats;
             targetBeat = beatOrigin + Math.Ceiling((earliestBeat - beatOrigin) / secondsPerBeat) * secondsPerBeat;
             beatPending = true;
             return;
         }
 
-        double offset = tapTime.GetValueOrDefault(now) - targetBeat;
-        if (tapTime.HasValue && Math.Abs(offset) <= validWindow)
+        while (beatEvents.TryDequeue(out var input))
         {
-            beatPending = false;
+            Key expectedKey = notes[noteIndex];
+            // Key.None은 홀드 패턴의 Space 떼기 입력이다.
+            bool expectsRelease = expectedKey == Key.None;
+            if (!input.isPressed && (!expectsRelease || input.key != Key.Space))
+                continue;
+
+            double offset = input.time - targetBeat;
+            if (offset > validWindow)
+                break;
+
+            if (offset < -validWindow)
+            {
+                if (!input.isPressed)
+                {
+                    MissBeat("Space를 너무 일찍 뗐습니다", now);
+                    return;
+                }
+
+                SetFeedback("너무 빨랐습니다", now);
+                continue;
+            }
+
+            if (input.isPressed && input.key != expectedKey)
+            {
+                MissBeat("표시된 키와 다릅니다", now);
+                return;
+            }
+
             SetFeedback(Math.Abs(offset) <= validWindow * 0.5 ? "정확" : "아슬아슬", now);
-            CompleteBeat();
-            return;
+            noteIndex++;
+            if (noteIndex == noteCount)
+            {
+                beatPending = false;
+                CompleteBeat();
+                return;
+            }
+
+            targetBeat += secondsPerBeat;
         }
 
         if (now > targetBeat + validWindow)
-        {
-            beatPending = false;
-            SetFeedback("박자를 놓쳤습니다", now);
-            if (step == Step.DeviceChecks)
-                vehicleChecks.SubmitBeat(false);
+            MissBeat("박자를 놓쳤습니다", now);
+    }
+
+    private void MissBeat(string message, double now)
+    {
+        beatPending = false;
+        SetFeedback(message, now);
+        if (step == Step.DeviceChecks)
+            vehicleChecks.SubmitBeat(false, message);
+        else
+            retryPattern = true;
+    }
+
+    private void PreparePattern()
+    {
+        noteCount = 1;
+        notes[0] = Key.Space;
+        currentPattern = Pattern.Tap;
+        if (!useMixedPatterns)
             return;
+
+        if (nextPattern == patternOrder.Length)
+        {
+            // 세 종류를 한 번씩 출제할 수 있도록 묶음 안에서 순서만 섞는다.
+            for (int i = patternOrder.Length - 1; i > 0; i--)
+            {
+                int other = UnityEngine.Random.Range(0, i + 1);
+                (patternOrder[i], patternOrder[other]) = (patternOrder[other], patternOrder[i]);
+            }
+            nextPattern = 0;
         }
 
-        if (tapTime.HasValue && offset < -validWindow)
-            SetFeedback("너무 빨랐습니다", now);
+        currentPattern = patternOrder[nextPattern++];
+        switch (currentPattern)
+        {
+            case Pattern.ArrowSequence:
+                noteCount = Mathf.Clamp(arrowSequenceLength, 2, notes.Length);
+                for (int i = 0; i < noteCount; i++)
+                    notes[i] = ArrowKeys[UnityEngine.Random.Range(0, ArrowKeys.Length)];
+                break;
+            case Pattern.Hold:
+                noteCount = 2;
+                notes[1] = Key.None;
+                break;
+        }
     }
 
     private void CompleteBeat()
@@ -174,7 +272,7 @@ public sealed class PreIgnitionExam : MonoBehaviour
 
         if (metronomeClip != null)
             Destroy(metronomeClip);
-        metronomeClip = AudioClip.Create("M02 Metronome", samplesPerBeat, 1, sampleRate, false);
+        metronomeClip = AudioClip.Create("Exam Metronome", samplesPerBeat, 1, sampleRate, false);
         metronomeClip.SetData(samples, 0);
         metronome.clip = metronomeClip;
         metronome.loop = true;
@@ -242,7 +340,7 @@ public sealed class PreIgnitionExam : MonoBehaviour
         {
             string status = now < feedbackUntil ? $" · {beatFeedback}" : string.Empty;
             GUI.Box(new Rect(left, Screen.height - 118f, width, 72f),
-                $"{prompt}\nSPACE · 표시가 가운데에 오면 누르세요{status}", promptStyle);
+                $"{prompt}\n{PatternInstruction()}{status}", promptStyle);
             DrawBeat(LerpMarker(now), left, width);
         }
         else
@@ -250,6 +348,31 @@ public sealed class PreIgnitionExam : MonoBehaviour
             string status = now < feedbackUntil && step != Step.DeviceChecks ? $"\n{beatFeedback}" : string.Empty;
             GUI.Box(new Rect(left, Screen.height - 98f, width, 72f), prompt + status, promptStyle);
         }
+    }
+
+    private string PatternInstruction()
+    {
+        if (currentPattern == Pattern.Hold)
+            return noteIndex == 0 ? "SPACE · 이번 박자에 누르고 유지" : "SPACE · 이번 박자에 떼기";
+
+        if (currentPattern == Pattern.ArrowSequence)
+        {
+            string sequence = string.Empty;
+            for (int i = 0; i < noteCount; i++)
+            {
+                string arrow = notes[i] switch
+                {
+                    Key.UpArrow => "↑",
+                    Key.DownArrow => "↓",
+                    Key.LeftArrow => "←",
+                    _ => "→"
+                };
+                sequence += i == noteIndex ? $" [{arrow}]" : $" {arrow}";
+            }
+            return $"방향키{sequence} · {noteIndex + 1}/{noteCount}";
+        }
+
+        return "SPACE · 표시가 가운데에 오면 누르세요";
     }
 
     private float LerpMarker(double now)
